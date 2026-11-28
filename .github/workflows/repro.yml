@@ -1,0 +1,107 @@
+name: Reproduce
+
+# On every push and pull request: the released Sablier must reproduce the race (EXPECT=bug).
+# Run it by hand with a repository and ref to build Sablier from source and check a fix (EXPECT=fixed).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sablier_repository:
+        description: Sablier repository to build (owner/name); empty = the released image below
+        default: ""
+      sablier_ref:
+        description: Branch, tag or SHA of that repository
+        default: ""
+      expect:
+        description: bug (the race must show) or fixed (it must hit the race and never show)
+        type: choice
+        options: [bug, fixed]
+        default: bug
+      trials:
+        description: Trials to run (each takes about 2 minutes)
+        default: "3"
+
+permissions:
+  contents: read
+
+env:
+  # sablierapp/sablier 1.21.0, the release the race was found in.
+  RELEASED_IMAGE: docker.io/sablierapp/sablier:1.21.0@sha256:10736085e548adbed386c47c7a39f6f904715166a3bba5368f03f2eb8c432f7a
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SABLIER_REPOSITORY: ${{ inputs.sablier_repository }}
+      SABLIER_REF: ${{ inputs.sablier_ref }}
+      EXPECT: ${{ inputs.expect || 'bug' }}
+      TRIALS: ${{ inputs.trials || '3' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check out Sablier to build
+        if: inputs.sablier_repository != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.sablier_repository }}
+          ref: ${{ inputs.sablier_ref }}
+          path: sablier-src
+
+      - name: Set up Go
+        if: inputs.sablier_repository != ''
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sablier-src/go.mod
+          cache-dependency-path: sablier-src/go.sum
+
+      - name: Build Sablier
+        if: inputs.sablier_repository != ''
+        working-directory: sablier-src
+        run: |
+          CGO_ENABLED=0 go build -o ../candidate/sablier ./cmd/sablier
+          printf 'FROM gcr.io/distroless/static-debian12\nCOPY sablier /bin/sablier\nEXPOSE 10000\nENTRYPOINT ["/bin/sablier"]\nCMD ["start"]\n' > ../candidate/Dockerfile
+          docker build -t sablier-candidate:local ../candidate
+          echo "SABLIER_IMAGE=sablier-candidate:local" >> "$GITHUB_ENV"
+          echo "Built $SABLIER_REPOSITORY@$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Use the released Sablier
+        if: inputs.sablier_repository == ''
+        run: |
+          echo "SABLIER_IMAGE=$RELEASED_IMAGE" >> "$GITHUB_ENV"
+          echo "Released image: \`$RELEASED_IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create the cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          config: kind.yml
+          cluster_name: repro
+
+      - name: Deploy Sablier and the group
+        run: |
+          if [ "$SABLIER_IMAGE" = sablier-candidate:local ]; then kind load docker-image sablier-candidate:local --name repro; fi
+          sed "s#SABLIER_IMAGE#$SABLIER_IMAGE#" manifests/sablier.yml | kubectl apply -f -
+          kubectl apply -f manifests/group.yml
+          kubectl -n sablier rollout status deploy/sablier --timeout=180s
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:30000/health >/dev/null && break; sleep 2; done
+          curl -sf http://127.0.0.1:30000/health
+          kubectl -n sablier get deploy sablier -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+
+      - name: Run the trials
+        run: ./repro.sh
+
+      - name: Collect Sablier's full log
+        if: always()
+        run: |
+          mkdir -p out
+          kubectl -n sablier logs deploy/sablier --timestamps > out/sablier.log 2>&1 || true
+          kubectl -n demo get deploy -o wide > out/deployments.txt 2>&1 || true
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repro-${{ env.EXPECT }}-${{ github.run_attempt }}
+          path: out/
