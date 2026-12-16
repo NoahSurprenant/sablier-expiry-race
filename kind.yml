@@ -6,3 +6,8 @@ nodes:
     extraPortMappings:
       - containerPort: 30000
         hostPort: 30000
+# The cluster's own pulls (its Docker Hub images) go through the same mirror as the runner's Docker.
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".registry.mirrors."docker.io"]
+      endpoint = ["https://mirror.gcr.io"]

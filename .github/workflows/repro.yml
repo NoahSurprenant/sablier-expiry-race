@@ -57,6 +57,13 @@ jobs:
           go-version-file: sablier-src/go.mod
           cache-dependency-path: sablier-src/go.sum
 
+      - name: Docker Hub mirror and login
+        id: mirror
+        uses: PlayGrifball/setup-docker-mirror@3f898f4f1127771b02acadecebf0cc37ae49cebf # main
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Build Sablier
         if: inputs.sablier_repository != ''
         working-directory: sablier-src
